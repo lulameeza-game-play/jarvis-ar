@@ -6,7 +6,7 @@ VENV_PY = os.path.join(APPDIR, "venv", "Scripts", "python.exe")
 LLM = os.environ.get("JARVIS_LLM", "gemma3:4b")
 VOICE_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main/ar/ar_JO/kareem/medium/"
 VOICE_FILES = [("ar_JO-kareem-medium.onnx", 63201294), ("ar_JO-kareem-medium.onnx.json", 5024)]
-APP = r'''import os, sys, json, time, threading, queue, re, wave, datetime, subprocess
+APP = r'''import os, sys, json, time, threading, queue, re, wave, datetime, subprocess, secrets
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
@@ -27,7 +27,25 @@ SYSTEM = ("انت جارفيس، مساعد صوتي شخصي على لاب عل
           "ردودك قصيرة جدا، جملة لتلات جمل، لأنها بتتقري بصوت عالي. من غير ايموجي ولا رموز ولا ماركداون ولا قوائم. "
           "اكتب الأرقام بالحروف مش بالأرقام. لو مش عارف حاجة قول مش عارف. انت بتتكلم وتجاوب بس، مش بتفتح برامج ولا بتتحكم في الجهاز.")
 
-S = {"state": "loading", "text": "بحمّل الموديلات...", "log": [], "paused": False}
+S = {"state": "loading", "text": "بحمّل الموديلات...", "log": [], "paused": True}  # المايك مقفول من الأول
+ALLOWED_HOSTS = {"127.0.0.1:%d" % PORT, "localhost:%d" % PORT, "[::1]:%d" % PORT}
+ALLOWED_ORIGINS = {"http://127.0.0.1:%d" % PORT, "http://localhost:%d" % PORT}
+SESSIONS = set()          # رموز الجلسات الصالحة
+sessions_lock = threading.Lock()
+
+
+def new_session():
+    t = secrets.token_urlsafe(32)
+    with sessions_lock:
+        SESSIONS.add(t)
+        while len(SESSIONS) > 20:
+            SESSIONS.pop()
+    return t
+
+
+def session_ok(t):
+    with sessions_lock:
+        return bool(t) and t in SESSIONS
 lock = threading.Lock()
 typed = queue.Queue()
 stop_play = threading.Event()
@@ -309,7 +327,7 @@ def listen_loop():
             time.sleep(1)
 
 
-# ---------- local web UI (127.0.0.1 only) ----------
+# ---------- local web UI (127.0.0.1 only, session-locked) ----------
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -318,25 +336,62 @@ class H(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
 
+    def _deny(self, code, msg):
+        b = msg.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def _host_ok(self):
+        return self.headers.get("Host", "") in ALLOWED_HOSTS
+
+    def _origin_ok(self):
+        o = self.headers.get("Origin")
+        return o is None or o in ALLOWED_ORIGINS
+
+    def _token_ok(self):
+        return session_ok(self.headers.get("X-Jarvis-Token", ""))
+
     def do_GET(self):
+        if not self._host_ok():
+            return self._deny(403, "forbidden host")
         if self.path.startswith("/state"):
+            if not (self._origin_ok() and self._token_ok()):
+                return self._deny(403, "forbidden")
             with lock:
-                self._send(json.dumps({"state": S["state"], "text": S["text"], "log": S["log"]}).encode(), "application/json")
-        else:
-            self._send(open(os.path.join(HERE, "page.html"), "rb").read(), "text/html; charset=utf-8")
+                data = json.dumps({"state": S["state"], "text": S["text"], "log": S["log"]}).encode()
+            return self._send(data, "application/json")
+        if self.path not in ("/", "/index.html"):
+            return self._deny(404, "not found")
+        if not self._origin_ok():
+            return self._deny(403, "forbidden origin")
+        page = open(os.path.join(HERE, "page.html"), encoding="utf-8").read()
+        page = page.replace("__TOKEN__", new_session())
+        self._send(page.encode("utf-8"), "text/html; charset=utf-8")
 
     def do_POST(self):
-        n = int(self.headers.get("Content-Length", 0))
+        if not self._host_ok():
+            return self._deny(403, "forbidden host")
+        if not (self._origin_ok() and self._token_ok()):
+            return self._deny(403, "forbidden")
+        n = int(self.headers.get("Content-Length", 0) or 0)
         body = self.rfile.read(n).decode("utf-8") if n else ""
         if self.path == "/toggle":
             S["paused"] = not S["paused"]
             if S["paused"]:
                 stop_play.set()
         elif self.path == "/text":
-            typed.put(body)
+            if not S["paused"]:
+                typed.put(body[:2000])
+        else:
+            return self._deny(404, "not found")
         self._send(b"{}", "application/json")
 
 
@@ -350,8 +405,9 @@ def main():
             import webbrowser; webbrowser.open("http://localhost:%d/" % PORT)
     print("Jarvis is running (everything stays on this laptop). Keep this window open; close it to quit.")
     load_models()
-    addlog("b", "جاهز. قول جارفيس وبعدها طلبك.")
-    if TEST:
+    setst("paused", "واقف. المايك مقفول. دوس ابدأ الاستماع.")
+    addlog("b", "جاهز. دوس ابدأ الاستماع عشان أسمعك.")
+    if TEST and os.environ.get("JARVIS_AUTOSTART"):
         S["paused"] = False
     listen_loop()
     if TEST:
@@ -386,16 +442,17 @@ small{opacity:.75;margin-top:12px;text-align:center;max-width:640px;line-height:
 <button id="toggle">إيقاف الاستماع</button>
 <div id="log"></div>
 <div id="row"><input id="txt" placeholder="أو اكتب هنا..."><button id="send">ابعت</button></div>
-<small>كل حاجة بتشتغل على اللاب بس: السماع والعقل والصوت. مفيش حاجة بتتبعت على النت. قول "جارفيس" وبعدها طلبك. زرار الإيقاف بيقفل المايك بالكامل.</small>
+<small>كل حاجة بتشتغل على اللاب بس: السماع والعقل والصوت. مفيش حاجة بتتبعت على النت. المايك مقفول لحد ما تدوس "ابدأ الاستماع". بعد كده قول "جارفيس" وبعدها طلبك. الزرار الأحمر بيقفل المايك تاني.</small>
 <script>
-const $=i=>document.getElementById(i);let n=0;
-async function poll(){try{const s=await (await fetch('/state')).json();
+const TOKEN="__TOKEN__";const $=i=>document.getElementById(i);let n=0;
+async function post(path,body){const r=await fetch(path,{method:"POST",headers:{"X-Jarvis-Token":TOKEN},body:body||""});if(!r.ok)throw new Error(r.status);return r}
+async function poll(){try{const r=await fetch('/state',{headers:{'X-Jarvis-Token':TOKEN}});if(!r.ok)throw new Error(r.status);const s=await r.json();
 document.body.className=s.state;$('status').textContent=s.text;
 $('toggle').textContent=s.state==='paused'?'ابدأ الاستماع':'إيقاف الاستماع';
 if(s.log.length!==n){$('log').innerHTML='';s.log.forEach(m=>{const d=document.createElement('div');d.className='m '+m[0];d.textContent=m[1];$('log').appendChild(d)});n=s.log.length;$('log').scrollTop=1e9}
 }catch(e){$('status').textContent='البرنامج واقف. افتح الملف تاني.'}setTimeout(poll,600)}
-$('toggle').onclick=()=>fetch('/toggle',{method:'POST'});
-$('send').onclick=()=>{const v=$('txt').value.trim();if(v){fetch('/text',{method:'POST',body:v});$('txt').value=''}};
+$('toggle').onclick=()=>post('/toggle').catch(()=>{$('status').textContent='الجلسة قفلت. اعمل تحديث للصفحة.'});
+$('send').onclick=()=>{const v=$('txt').value.trim();if(v){post('/text',v).catch(()=>{$('status').textContent='الجلسة قفلت. اعمل تحديث للصفحة.'});$('txt').value=''}};
 $('txt').onkeydown=e=>{if(e.key==='Enter')$('send').click()};poll();
 </script></body></html>
 '''
